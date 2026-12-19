@@ -10,11 +10,15 @@
 
 安全规则：三家 API 合计拉到的条目 < 3 时以失败退出，workflow 不会发布，
 GitHub Pages 上保留上一版好列表，绝不发空表。
+每条线路拉取失败或返回为空时自动重试 3 次（间隔递增），
+避免公共 API 偶发抖动导致整轮刷新失败。
 仅使用 Python 标准库，无第三方依赖。
 """
 
 import os
 import sys
+import time
+import ipaddress
 import urllib.request
 from datetime import datetime, timezone
 
@@ -33,30 +37,50 @@ STATIC_FALLBACK = [
 ]
 
 OUT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "public", "optimal.txt")
-MIN_API_ENTRIES = 3
+MIN_API_ENTRIES = 12
 TIMEOUT = 20
+MAX_ATTEMPTS = 3
 
 
 def fetch(url):
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (edge-optimal)"})
     with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-        return resp.read().decode("utf-8", "replace")
+        return resp.read(1 << 20).decode("utf-8", "replace")
 
 
 def parse(text):
-    """解析 `IP#备注` 或 `IP:端口#备注` 行，返回裸 IP 列表（保序）。"""
+    """解析 `IP#备注` 或 `IP:端口#备注`，只接受公网 IPv4 且端口为 443（或无端口）。"""
     ips = []
-    for line in text.splitlines():
-        line = line.strip()
+    for chunk in text.replace(",", "\n").splitlines():
+        line = chunk.strip()
         if not line or line.startswith("#"):
             continue
         addr = line.split("#")[0].strip()
-        host = addr.split(":")[0].strip()
-        # 只接受 IPv4 字面量
-        parts = host.split(".")
-        if len(parts) == 4 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
-            ips.append(host)
+        host, _, port = addr.partition(":")
+        if port and port.strip() != "443":
+            continue
+        try:
+            ip = ipaddress.IPv4Address(host.strip())
+        except ValueError:
+            continue
+        if ip.is_global:
+            ips.append(str(ip))
     return ips
+
+
+def fetch_ips(carrier, url):
+    """拉取单条线路，失败或为空时重试，最多 MAX_ATTEMPTS 次。"""
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            ips = parse(fetch(url))
+            if ips:
+                return ips
+            print(f"[WARN] {carrier}优选 API 第 {attempt} 次返回为空", flush=True)
+        except Exception as exc:
+            print(f"[WARN] {carrier}优选 API 第 {attempt} 次拉取失败: {exc}", flush=True)
+        if attempt < MAX_ATTEMPTS:
+            time.sleep(5 * attempt)
+    return []
 
 
 def main():
@@ -64,11 +88,7 @@ def main():
     seen = set()
     total_api = 0
     for carrier, url in APIS:
-        try:
-            ips = parse(fetch(url))
-        except Exception as exc:
-            print(f"[WARN] {carrier}优选 API 拉取失败: {exc}", flush=True)
-            ips = []
+        ips = fetch_ips(carrier, url)
         count = 0
         for ip in ips:
             if ip in seen:
@@ -91,8 +111,10 @@ def main():
 
     os.makedirs(os.path.dirname(OUT_PATH), exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    with open(OUT_PATH, "w", encoding="utf-8") as f:
+    tmp_path = OUT_PATH + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
+    os.replace(tmp_path, OUT_PATH)
     print(f"[DONE] 共 {len(lines)} 条（API {total_api} + 静态 {len(lines) - total_api}），生成于 {stamp} -> {OUT_PATH}", flush=True)
 
 
